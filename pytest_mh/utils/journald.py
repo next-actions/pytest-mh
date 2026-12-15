@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from pytest_mh.cli import CLIBuilder, CLIBuilderArgs
@@ -24,8 +25,8 @@ class JournaldUtils(MultihostUtility[MultihostHost]):
 
         self.host: MultihostHost = host
 
-        self._cursor: int | None = None
-        """Start of the current journal window; overrides the test start when set by :meth:`clear`."""
+        self._cursor: str | None = None
+        """Journal cursor at which the current journal window starts, set by :meth:`clear`."""
 
     @property
     def now(self) -> int:
@@ -53,9 +54,29 @@ class JournaldUtils(MultihostUtility[MultihostHost]):
 
     def clear(self) -> None:
         """
-        Reset the journal window used by :meth:`journalctl` to the current time.
+        Reset the journal window used by :meth:`journalctl` to the current journal position.
+
+        The window is anchored at a journal cursor, which is a monotonic position in
+        the journal. Unlike time-based windowing, it is not affected by changes of the
+        host clock, which may step by hours during a test run and make a wall-clock
+        window match entries of previous tests. If the cursor cannot be read,
+        :meth:`journalctl` falls back to the test start time.
         """
-        self._cursor = self.now
+        result = self.host.conn.exec(
+            ["journalctl", "--lines=1", "--output=json", "--show-cursor", "--no-pager"],
+            raise_on_error=False,
+            log_level=ProcessLogLevel.Error,
+        )
+
+        match = re.search(r"^-- cursor: (.+)$", result.stdout, re.MULTILINE)
+        if match is None:
+            self.logger.warning(
+                f"Unable to read journal cursor (rc={result.rc}, stdout={result.stdout!r}, "
+                f"stderr={result.stderr!r}); falling back to the test start time."
+            )
+            self._cursor = None
+        else:
+            self._cursor = match.group(1)
 
     def journalctl(
         self,
@@ -76,7 +97,9 @@ class JournaldUtils(MultihostUtility[MultihostHost]):
         Execute journalctl with given arguments. Show messages only for current test run, by default.
         Note that raise_on_error is False and the command may return non-zero return code.
 
-        :param current: Show messages only for current test run, defaults to True
+        :param current: Show messages only for entries written during the current test
+            run, defaults to True. The window starts at the journal cursor captured by
+            :meth:`clear`, or at the test start time if :meth:`clear` was not called.
         :type current: bool, optional
         :param unit: Show messages for the specified systemd unit, defaults to None
         :type unit: str | None, optional
@@ -102,16 +125,23 @@ class JournaldUtils(MultihostUtility[MultihostHost]):
         :rtype: ProcessResult
         """
         cli: CLIBuilder = self.host.cli
-        window_start = self._cursor if self._cursor is not None else self.host.test_start_timestamp
+        after_cursor: str | None = None
 
-        if current:
-            since = since if since else f"@{window_start}"
+        if current and not since:
+            if self._cursor is not None:
+                # Entries are matched by their position in the journal, not by their
+                # timestamps, so the window stays correct even if the host clock is
+                # changed during the test run.
+                after_cursor = self._cursor
+            else:
+                since = f"@{self.host.test_start_timestamp}"
 
         args = args if args else []
         builder: CLIBuilderArgs = {
             "unit": (cli.option.VALUE, unit),
             "lines": (cli.option.VALUE, lines),
             "since": (cli.option.VALUE, since),
+            "after-cursor": (cli.option.VALUE, after_cursor),
             "reverse": (cli.option.SWITCH, reverse),
             "grep": (cli.option.VALUE, grep),
             "output": (cli.option.VALUE, output),
